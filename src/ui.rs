@@ -8,6 +8,7 @@ use crossterm::{
     terminal::{self, ClearType},
 };
 use std::io::{self, Write};
+use chrono::Utc;
 
 /// Result of the interactive selector: either a URL was chosen, or the user cancelled.
 pub enum Selection {
@@ -102,6 +103,95 @@ fn run_event_loop(
     }
 }
 
+/// Format a Unix timestamp as a concise relative time string.
+fn format_time_ago(last_visit_unix: i64) -> String {
+    let now = Utc::now().timestamp();
+    let diff = now - last_visit_unix;
+
+    if diff < 0 {
+        return "now".to_string();
+    }
+
+    let minutes = diff / 60;
+    let hours = diff / 3600;
+    let days = diff / 86400;
+    let weeks = diff / (86400 * 7);
+    let months = diff / (86400 * 30);
+    let years = diff / (86400 * 365);
+
+    if diff < 60 {
+        "now".to_string()
+    } else if minutes < 60 {
+        format!("{}m", minutes)
+    } else if hours < 24 {
+        format!("{}h", hours)
+    } else if days < 7 {
+        format!("{}d", days)
+    } else if weeks < 4 {
+        format!("{}w", weeks)
+    } else if months < 12 {
+        format!("{}mo", months)
+    } else {
+        format!("{}y", years)
+    }
+}
+
+/// Highlight matching substrings in the text based on query terms.
+/// Returns segments with their highlight status.
+fn highlight_matches(text: &str, query: &str) -> Vec<(String, bool)> {
+    if query.trim().is_empty() {
+        return vec![(text.to_string(), false)];
+    }
+
+    let text_lower = text.to_lowercase();
+    let query_lower = query.to_lowercase();
+    let terms: Vec<&str> = query_lower.split_whitespace().collect();
+
+    // Find all match positions for each term.
+    let mut matches: Vec<(usize, usize)> = Vec::new();
+    for term in &terms {
+        let mut start = 0;
+        while let Some(pos) = text_lower[start..].find(term) {
+            let abs_pos = start + pos;
+            matches.push((abs_pos, abs_pos + term.len()));
+            start = abs_pos + 1;
+        }
+    }
+
+    if matches.is_empty() {
+        return vec![(text.to_string(), false)];
+    }
+
+    // Sort and merge overlapping matches.
+    matches.sort_by_key(|m| m.0);
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in matches {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+
+    // Build segments.
+    let mut segments = Vec::new();
+    let mut pos = 0;
+    for (start, end) in merged {
+        if pos < start {
+            segments.push((text[pos..start].to_string(), false));
+        }
+        segments.push((text[start..end].to_string(), true));
+        pos = end;
+    }
+    if pos < text.len() {
+        segments.push((text[pos..].to_string(), false));
+    }
+
+    segments
+}
+
 fn draw(
     stdout: &mut io::Stdout,
     filtered: &[&HistoryEntry],
@@ -162,33 +252,52 @@ fn draw(
         let title_max = cols.saturating_sub(3);
         let display_title = truncate(title, title_max);
 
-        let url_max = cols.saturating_sub(4);
+        let time_ago = format_time_ago(entry.last_visit_time);
+        // Reserve space for "    [url]  [time]"
+        let url_max = cols.saturating_sub(4 + 2 + time_ago.len());
         let display_url = truncate(&entry.url, url_max);
 
-        if is_selected {
-            execute!(
-                stdout,
-                style::PrintStyledContent(format!("{}{}", marker, display_title).white().bold()),
-            )?;
-        } else {
-            execute!(
-                stdout,
-                style::PrintStyledContent(format!("{}{}", marker, display_title).white()),
-            )?;
+        // Render title with highlighting.
+        execute!(stdout, style::Print(marker))?;
+        let title_segments = highlight_matches(display_title, query);
+        for (segment, highlighted) in title_segments {
+            if is_selected {
+                if highlighted {
+                    execute!(stdout, style::PrintStyledContent(segment.white().bold().underlined()))?;
+                } else {
+                    execute!(stdout, style::PrintStyledContent(segment.white().bold()))?;
+                }
+            } else {
+                if highlighted {
+                    execute!(stdout, style::PrintStyledContent(segment.white().underlined()))?;
+                } else {
+                    execute!(stdout, style::PrintStyledContent(segment.white()))?;
+                }
+            }
         }
         execute!(stdout, cursor::MoveToNextLine(1))?;
 
-        if is_selected {
-            execute!(
-                stdout,
-                style::PrintStyledContent(format!("    {}", display_url).cyan()),
-            )?;
-        } else {
-            execute!(
-                stdout,
-                style::PrintStyledContent(format!("    {}", display_url).dark_grey()),
-            )?;
+        // Render URL with highlighting.
+        execute!(stdout, style::Print("    "))?;
+        let url_segments = highlight_matches(display_url, query);
+        for (segment, highlighted) in url_segments {
+            if is_selected {
+                if highlighted {
+                    execute!(stdout, style::PrintStyledContent(segment.cyan().underlined()))?;
+                } else {
+                    execute!(stdout, style::PrintStyledContent(segment.cyan()))?;
+                }
+            } else {
+                if highlighted {
+                    execute!(stdout, style::PrintStyledContent(segment.white().underlined()))?;
+                } else {
+                    execute!(stdout, style::PrintStyledContent(segment.dark_grey()))?;
+                }
+            }
         }
+        // Add the last visited time at the end.
+        execute!(stdout, style::Print("  "))?;
+        execute!(stdout, style::PrintStyledContent(time_ago.dark_grey()))?;
         execute!(stdout, cursor::MoveToNextLine(1))?;
     }
 
@@ -248,6 +357,7 @@ fn filter_and_rank<'a>(entries: &'a [HistoryEntry], query: &str) -> Vec<&'a Hist
 /// Otherwise returns a positive score with bonuses for:
 ///   - Title matches (weighted 2×)
 ///   - Prefix/word-boundary matches
+///   - Phrase matches (consecutive terms get a 3× bonus)
 fn match_score(title: &str, url: &str, terms: &[&str]) -> f64 {
     let title_lower = title.to_lowercase();
     let url_lower = url.to_lowercase();
@@ -284,7 +394,21 @@ fn match_score(title: &str, url: &str, terms: &[&str]) -> f64 {
         total += term_score;
     }
 
-    total / terms.len() as f64
+    let base_score = total / terms.len() as f64;
+
+    // Check for phrase matches (consecutive terms).
+    // If the full query appears as a consecutive phrase, apply a 3× bonus.
+    if terms.len() > 1 {
+        let phrase = terms.join(" ");
+        if title_lower.contains(&phrase) {
+            return base_score * 3.0;
+        }
+        if url_lower.contains(&phrase) {
+            return base_score * 2.5;
+        }
+    }
+
+    base_score
 }
 
 fn truncate(s: &str, max_len: usize) -> &str {

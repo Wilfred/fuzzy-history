@@ -6,6 +6,7 @@ pub struct HistoryEntry {
     pub url: String,
     pub title: String,
     pub frecency: f64,
+    pub last_visit_time: i64, // Unix timestamp
 }
 
 /// Seconds between 1601-01-01 (Chrome/Windows epoch) and 1970-01-01 (Unix epoch).
@@ -126,6 +127,7 @@ pub fn load_chrome_history(history_path: &PathBuf) -> Result<Vec<HistoryEntry>> 
                 url,
                 title,
                 frecency,
+                last_visit_time: last_visit_unix,
             }
         })
         .collect();
