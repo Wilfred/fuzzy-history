@@ -1,0 +1,15 @@
+[package]
+name = "fuzzy-history"
+version = "0.1.0"
+edition = "2021"
+description = "Fuzzy search Chrome browser history with frecency ranking"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+dirs = "5"
+open = "5"
+rusqlite = { version = "0.31", features = ["bundled"] }
+tempfile = "3"
